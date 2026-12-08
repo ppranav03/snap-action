@@ -19,11 +19,12 @@ TOKEN = "test-token-0123456789"
 AUTH = {"X-Auth-Token": TOKEN}
 
 
-def make_client(provider, **overrides):
+def make_client(provider, backup=None, **overrides):
     settings = Settings(
         _env_file=None, api_token=TOKEN, gemini_api_key="unused", **overrides
     )
-    return TestClient(create_app(settings, provider))
+    providers = [provider] if backup is None else [provider, backup]
+    return TestClient(create_app(settings, providers))
 
 
 def image_bytes(fmt="JPEG", size=(80, 40), **save_options):
@@ -52,8 +53,7 @@ def test_returns_actions_for_any_form_key_and_format(fmt):
     body = response.json()
     assert body["actions"][0]["type"] == "calendar_event"
     assert body["actions"][0]["title"] == "Bake Sale"
-    assert body["rejected_calls"] == 0
-    assert body["step_limit_reached"] is False
+    assert body["notice"] == ""
     # The provider always receives a JPEG, whatever was uploaded.
     assert provider.sessions[0]["image_jpeg"].startswith(b"\xff\xd8")
 
@@ -121,7 +121,7 @@ def test_logs_latency_and_tokens(caplog):
     with caplog.at_level(logging.INFO, logger="snap_action"):
         post(make_client(FakeProvider()))
     assert "status=ok" in caplog.text
-    assert "model_ms=" in caplog.text
+    assert "total_ms=" in caplog.text
     # Two model turns of 125 tokens each.
     assert "steps=2" in caplog.text
     assert "total_tokens=250" in caplog.text

@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .tools import (
     AskClarification,
@@ -20,6 +20,7 @@ from .tools import (
 )
 
 DEFAULT_DURATION = timedelta(hours=1)
+DATE_HINT = 'Reply with a full date, like "March 5".'
 
 
 class CalendarEvent(BaseModel):
@@ -47,6 +48,10 @@ class Clarification(BaseModel):
     question: str
     about: Literal["calendar_event", "email_draft", "other"]
     known_details: str
+    # The incomplete proposal, kept on the server so the answer can finish it.
+    source: ProposeCalendarEvent | ProposeEmailDraft | None = Field(
+        default=None, exclude=True, repr=False
+    )
 
 
 class Nothing(BaseModel):
@@ -77,6 +82,7 @@ def _email_action(call: ProposeEmailDraft) -> Action:
             question=f"What is the email address for {who}?",
             about="email_draft",
             known_details=f"Subject: {call.subject}\nBody: {call.body}",
+            source=call,
         )
     return EmailDraft(
         to=call.recipient_address,
@@ -105,7 +111,7 @@ def _describe(day: date) -> str:
 def _resolve_date(fact: DateFact, today: date) -> tuple[date | None, str | None]:
     """Return (date, None), or (None, question to ask)."""
     if fact.month is None or fact.day is None:
-        return None, f'The image says "{fact.text}". What exact date is that?'
+        return None, f'The image says "{fact.text}". What date is that? {DATE_HINT}'
 
     if fact.year is None:
         resolved = _next_upcoming(fact.month, fact.day, today)
@@ -115,13 +121,13 @@ def _resolve_date(fact: DateFact, today: date) -> tuple[date | None, str | None]
         except ValueError:
             resolved = None
     if resolved is None:
-        return None, f'"{fact.text}" is not a valid date. What is the correct date?'
+        return None, f'"{fact.text}" is not a valid date. What is it? {DATE_HINT}'
 
     if fact.weekday and f"{resolved:%A}" != fact.weekday:
         return None, (
             f'The image says "{fact.text}" ({fact.weekday}), but '
             f"{_describe(resolved)} does not match that weekday. "
-            "What is the correct date?"
+            f"What is the correct date? {DATE_HINT}"
         )
     return resolved, None
 
@@ -134,15 +140,18 @@ def _calendar_action(
             question=f"{call.title}: {question}",
             about="calendar_event",
             known_details=call.model_dump_json(exclude_none=True),
+            source=call,
         )
 
     if call.date is None:
-        return ask("What date is this event?")
+        return ask(f"What date is this event? {DATE_HINT}")
     day, question = _resolve_date(call.date, now.date())
     if day is None:
-        return ask(question or "What date is this event?")
+        return ask(question or f"What date is this event? {DATE_HINT}")
     if call.start_time is None:
-        return ask(f"What time does it start on {_describe(day)}?")
+        return ask(
+            f'What time does it start on {_describe(day)}? Reply like "6:30 PM".'
+        )
 
     assumptions: list[str] = []
     warnings: list[str] = []

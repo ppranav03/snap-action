@@ -55,6 +55,16 @@ class ProviderError(Exception):
         super().__init__(message)
         self.status_code = status_code
 
+    @property
+    def is_transient(self) -> bool:
+        """Worth trying another model: timeouts, rate limits, server trouble.
+
+        Errors such as a bad API key or a wrong model name are not, because
+        hiding them behind a backup would hide a setup mistake.
+        """
+        code = self.status_code
+        return code is None or code in (408, 429) or code >= 500
+
 
 class AgentSession(Protocol):
     """One conversation. The provider keeps the history in its own format."""
@@ -72,7 +82,7 @@ class VisionProvider(Protocol):
     def start_session(
         self,
         *,
-        image_jpeg: bytes,
+        image_jpeg: bytes | None,
         system_instruction: str,
         prompt: str,
         tools: list[ToolSpec],

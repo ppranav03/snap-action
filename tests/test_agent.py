@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from helpers import FakeProvider, call, email_args, event_args
-from snap_action.agent import AgentError, AgentStats, run_agent
+from snap_action.agent import AgentError, AgentStats, Task, run_agent
 
 ZONE = ZoneInfo("America/New_York")
 NOW = datetime(2026, 11, 27, 12, 0, tzinfo=ZONE)
@@ -20,7 +20,8 @@ def run(turns, **limits):
     provider = FakeProvider(turns)
     stats = AgentStats()
     options = {"max_steps": 4, "max_actions": 10} | limits
-    result = run_agent(provider, b"jpg", now=NOW, zone=ZONE, stats=stats, **options)
+    task = Task(prompt="p", image_jpeg=b"jpg")
+    result = run_agent(provider, task, now=NOW, zone=ZONE, stats=stats, **options)
     return result, provider, stats
 
 

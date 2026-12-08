@@ -17,6 +17,7 @@ class GeminiProvider:
         model: str,
         thinking_level: str,
         timeout_seconds: int,
+        attempts: int = 2,
         client: Any = None,
     ) -> None:
         self.model = model
@@ -25,30 +26,29 @@ class GeminiProvider:
             api_key=api_key,
             http_options=types.HttpOptions(
                 timeout=timeout_seconds * 1000,  # milliseconds
-                # One retry only: each attempt counts against the free quota.
-                retry_options=types.HttpRetryOptions(attempts=2),
+                # Each attempt counts against the free quota.
+                retry_options=types.HttpRetryOptions(attempts=attempts),
             ),
         )
 
     def start_session(
         self,
         *,
-        image_jpeg: bytes,
+        image_jpeg: bytes | None,
         system_instruction: str,
         prompt: str,
         tools: list[ToolSpec],
     ) -> "GeminiSession":
-        first_step = {
-            "type": "user_input",
-            "content": [
-                {"type": "text", "text": prompt},
+        content = [{"type": "text", "text": prompt}]
+        if image_jpeg is not None:
+            content.append(
                 {
                     "type": "image",
                     "mime_type": "image/jpeg",
                     "data": base64.b64encode(image_jpeg).decode("ascii"),
-                },
-            ],
-        }
+                }
+            )
+        first_step = {"type": "user_input", "content": content}
         request = {
             "model": self.model,
             "system_instruction": system_instruction,

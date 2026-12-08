@@ -1,5 +1,7 @@
 """The agent loop: let the model call tools, validate each call, stop safely."""
 
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -7,8 +9,17 @@ from zoneinfo import ZoneInfo
 from pydantic import ValidationError
 
 from .actions import Action, Nothing, to_action
-from .providers.base import ToolCall, ToolResult, Usage, VisionProvider
-from .tools import TOOL_SPECS, TOOLS
+from .providers.base import (
+    ProviderError,
+    ToolCall,
+    ToolResult,
+    ToolSpec,
+    Usage,
+    VisionProvider,
+)
+from .tools import TOOL_SPECS, TOOLS, Strict
+
+logger = logging.getLogger("snap_action")
 
 SYSTEM_INSTRUCTION = """\
 You turn one screenshot or flyer photo into proposed actions by calling tools.
@@ -34,9 +45,27 @@ How to respond:
 - If the image needs no event or email, call no_action.
 """
 
+# Gets validated arguments and returns them (possibly adjusted), or raises
+# ValueError with a message for the model.
+Review = Callable[[Strict], Strict]
+# Gets raw arguments before validation and may strip values from them.
+Clean = Callable[[dict], dict]
+
 
 class AgentError(Exception):
     """The model did not produce any usable action."""
+
+
+@dataclass(frozen=True)
+class Task:
+    """What one agent run is asked to do."""
+
+    prompt: str
+    image_jpeg: bytes | None = None
+    system_instruction: str = SYSTEM_INSTRUCTION
+    tools: list[ToolSpec] = field(default_factory=lambda: list(TOOL_SPECS))
+    clean: Clean | None = None
+    review: Review | None = None
 
 
 @dataclass
@@ -50,6 +79,8 @@ class AgentResult:
 class AgentStats:
     """Filled in as the agent runs, so failed requests can be logged too."""
 
+    model: str = "-"
+    fallback_used: bool = False
     steps: int = 0
     usage: Usage = Usage()
     # Names of invalid fields only; values may be private.
@@ -64,9 +95,31 @@ def build_prompt(now: datetime, timezone: str) -> str:
     )
 
 
+def run_with_fallback(
+    providers: list[VisionProvider], task: Task, *, stats: AgentStats, **limits
+) -> AgentResult:
+    """Try each model in turn, moving on only after a temporary failure.
+
+    The backup starts the task from the beginning, because one model's
+    conversation history can't be handed to another.
+    """
+    for position, provider in enumerate(providers):
+        stats.model = provider.model
+        stats.fallback_used = position > 0
+        try:
+            return run_agent(provider, task, stats=stats, **limits)
+        except ProviderError as exc:
+            if position == len(providers) - 1 or not exc.is_transient:
+                raise
+            logger.warning(
+                "model=%s failed, trying backup: %s", provider.model, str(exc)[:200]
+            )
+    raise ValueError("No model providers configured")
+
+
 def run_agent(
     provider: VisionProvider,
-    image_jpeg: bytes,
+    task: Task,
     *,
     now: datetime,
     zone: ZoneInfo,
@@ -75,11 +128,12 @@ def run_agent(
     stats: AgentStats,
 ) -> AgentResult:
     session = provider.start_session(
-        image_jpeg=image_jpeg,
-        system_instruction=SYSTEM_INSTRUCTION,
-        prompt=build_prompt(now, zone.key),
-        tools=TOOL_SPECS,
+        image_jpeg=task.image_jpeg,
+        system_instruction=task.system_instruction,
+        prompt=task.prompt,
+        tools=task.tools,
     )
+    allowed = [tool.name for tool in task.tools]
     result = AgentResult()
     results: list[ToolResult] = []
     feedback: str | None = None
@@ -87,6 +141,7 @@ def run_agent(
     unfixed = 0  # invalid calls waiting for the model to correct them
 
     while True:
+        # stats.steps spans a fallback too, so the cap covers the whole request.
         if stats.steps >= max_steps:
             result.step_limit_reached = True
             break
@@ -106,7 +161,14 @@ def run_agent(
 
         invalid = 0
         for call in turn.calls:
-            error = _record(call, result, now, zone, max_actions, stats)
+            error = None
+            if call.name not in allowed:
+                stats.validation_errors.append("unknown_tool")
+                error = f"Unknown tool. Use one of: {', '.join(allowed)}."
+            else:
+                arguments, error = _validate(call, task, stats)
+                if arguments is not None:
+                    _store(to_action(arguments, now, zone), result, max_actions)
             invalid += error is not None
             results.append(
                 ToolResult(
@@ -137,35 +199,33 @@ def run_agent(
     return result
 
 
-def _record(
-    call: ToolCall,
-    result: AgentResult,
-    now: datetime,
-    zone: ZoneInfo,
-    max_actions: int,
-    stats: AgentStats,
-) -> str | None:
-    """Validate one call and store its action. Return an error message if invalid."""
-    if call.name not in TOOLS:
-        stats.validation_errors.append("unknown_tool")
-        return f"Unknown tool. Use one of: {', '.join(TOOLS)}."
-
-    model = TOOLS[call.name][0]
+def _validate(
+    call: ToolCall, task: Task, stats: AgentStats
+) -> tuple[Strict | None, str | None]:
+    """Return (arguments, None) if the call is acceptable, else (None, error)."""
     try:
-        arguments = model.model_validate(call.arguments)
+        raw = task.clean(call.arguments) if task.clean else call.arguments
+        arguments = TOOLS[call.name][0].model_validate(raw)
+        if task.review:
+            arguments = task.review(arguments)
+        return arguments, None
     except ValidationError as exc:
         problems = []
         for item in exc.errors():
             location = ".".join(map(str, item["loc"])) or "arguments"
             stats.validation_errors.append(f"{call.name}.{location}")
             problems.append(f"{location}: {item['msg']}")
-        return "Invalid arguments. Fix and call again. " + "; ".join(problems)
+        message = "; ".join(problems)
+    except ValueError as exc:  # raised by a review
+        stats.validation_errors.append(f"{call.name}.review")
+        message = str(exc)
+    return None, "Invalid arguments. Fix and call again. " + message
 
-    action = to_action(arguments, now, zone)
+
+def _store(action: Action, result: AgentResult, max_actions: int) -> None:
     if action in result.actions:
-        return None  # exact duplicate
+        return  # exact duplicate
     if len(result.actions) >= max_actions:
         result.step_limit_reached = True
-        return None
+        return
     result.actions.append(action)
-    return None
